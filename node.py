@@ -13,6 +13,8 @@ clock = 0
 vc = {NODE_ID: 0}
 messages = []
 received = set()
+seen = {}
+pending = {}
 lock = threading.Lock()
 
 
@@ -29,6 +31,36 @@ def send_to_peer(peer, message):
                 return
         except Exception:
             time.sleep(0.3)
+
+
+def deliver_pending():
+    global clock
+
+    while True:
+        progress = False
+
+        for mid, message in list(pending.items()):
+            if all(
+                seen.get(node, 0) >= count
+                for node, count in message["seen"].items()
+            ):
+                clock = max(clock, message["lamport"]) + 1
+
+                for node, counter in message["vc"].items():
+                    vc[node] = max(vc.get(node, 0), counter)
+
+                vc[NODE_ID] += 1
+                messages.append(message)
+                received.add(mid)
+
+                sender = message["from"]
+                seen[sender] = seen.get(sender, 0) + 1
+
+                del pending[mid]
+                progress = True
+
+        if not progress:
+            break
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,10 +102,13 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": clock,
-                    "vc": dict(vc)
+                    "vc": dict(vc),
+                    "seen": dict(seen)
                 }
                 messages.append(message)
                 received.add(message["id"])
+                seen[NODE_ID] = seen.get(NODE_ID, 0) + 1
+                deliver_pending()
 
             for peer in PEERS:
                 threading.Thread(
@@ -89,12 +124,8 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 if message["id"] not in received:
-                    clock = max(clock, message["lamport"]) + 1
-                    for node, counter in message["vc"].items():
-                        vc[node] = max(vc.get(node, 0), counter)
-                    vc[NODE_ID] += 1
-                    messages.append(message)
-                    received.add(message["id"])
+                    pending[message["id"]] = message
+                    deliver_pending()
 
             return self.reply(200, {"ok": True})
 
