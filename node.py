@@ -1,3 +1,4 @@
+import queue
 import json
 import os
 import time
@@ -17,6 +18,11 @@ seen = {}
 pending = {}
 store = {}
 write_counters = {}
+balance = 1000
+snapshots = {}
+bank_received = set()
+peer_names = {peer.split(":")[0]: peer for peer in PEERS}
+channels = {name: queue.Queue() for name in peer_names}
 lock = threading.Lock()
 
 
@@ -91,6 +97,56 @@ def merge_version(key, version):
     store[key].append(version)
 
 
+def bank_worker(name):
+    while True:
+        event = channels[name].get()
+        send_to_peer(peer_names[name], event, "/bank")
+        channels[name].task_done()
+
+
+def start_snapshot(sid):
+    snapshots[sid] = {
+        "balance": balance,
+        "in_flight": {name: [] for name in peer_names},
+        "closed": set()
+    }
+
+    for name in peer_names:
+        channels[name].put({
+            "type": "marker",
+            "id": sid,
+            "from": NODE_ID
+        })
+
+
+def receive_bank(event):
+    global balance
+
+    sender = event["from"]
+
+    if event["type"] == "marker":
+        sid = event["id"]
+
+        if sid not in snapshots:
+            start_snapshot(sid)
+
+        snapshots[sid]["closed"].add(sender)
+        return
+
+    mid = event["id"]
+
+    if mid in bank_received:
+        return
+
+    bank_received.add(mid)
+    amount = event["amount"]
+    balance += amount
+
+    for snapshot in snapshots.values():
+        if sender not in snapshot["closed"]:
+            snapshot["in_flight"][sender].append(amount)
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -106,6 +162,25 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or "{}")
 
     def do_GET(self):
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path.split("/")[-1]
+
+            with lock:
+                snapshot = snapshots.get(sid)
+
+                if snapshot is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+
+                return self.reply(200, {
+                    "done": len(snapshot["closed"]) == len(peer_names),
+                    "balance": snapshot["balance"],
+                    "in_flight": snapshot["in_flight"]
+                })
+
         if self.path.startswith("/kv/"):
             key = self.path[4:]
 
@@ -125,7 +200,38 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        global clock
+        global clock, balance
+
+        if self.path == "/transfer":
+            data = self.body()
+
+            with lock:
+                balance -= data["amount"]
+
+                channels[data["to"]].put({
+                    "type": "transfer",
+                    "id": str(uuid.uuid4()),
+                    "from": NODE_ID,
+                    "amount": data["amount"]
+                })
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = str(uuid.uuid4())
+
+            with lock:
+                start_snapshot(sid)
+
+            return self.reply(200, {"id": sid})
+
+        if self.path == "/bank":
+            event = self.body()
+
+            with lock:
+                receive_bank(event)
+
+            return self.reply(200, {"ok": True})
 
         if self.path == "/say":
             data = self.body()
@@ -213,6 +319,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+for name in peer_names:
+    threading.Thread(
+        target=bank_worker,
+        args=(name,),
+        daemon=True
+    ).start()
 
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
